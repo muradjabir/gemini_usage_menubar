@@ -65,6 +65,13 @@ public struct RealUsageProvider {
         fallbackIsoFormatter.formatOptions = [.withInternetDateTime]
         
         let fileManager = FileManager.default
+        let resourceKeys: Set<URLResourceKey> = [.contentModificationDateKey]
+        
+        let userInputNeedle = [UInt8]("\"type\":\"USER_INPUT\"".utf8)
+        let settingsNeedle = [UInt8]("USER_SETTINGS_CHANGE".utf8)
+        let modelSelectionNeedle = [UInt8]("Model Selection".utf8)
+        let createdAtNeedle = [UInt8]("\"created_at\":\"".utf8)
+        
         if let subdirs = try? fileManager.contentsOfDirectory(at: geminiDir, includingPropertiesForKeys: nil) {
             for appDir in subdirs {
                 let brainDir = appDir.appendingPathComponent("brain")
@@ -78,86 +85,112 @@ public struct RealUsageProvider {
                         .appendingPathComponent("logs")
                         .appendingPathComponent("transcript.jsonl")
                     
-                    guard fileManager.fileExists(atPath: transcriptPath.path) else { continue }
-                    guard let fileHandle = try? FileHandle(forReadingFrom: transcriptPath) else { continue }
-                    defer { try? fileHandle.close() }
+                    // Skip files that have not been modified in the past 7 days
+                    guard let resourceValues = try? transcriptPath.resourceValues(forKeys: resourceKeys),
+                          let modDate = resourceValues.contentModificationDate,
+                          modDate >= sevenDaysAgo else {
+                        continue
+                    }
                     
-                    let data = fileHandle.readDataToEndOfFile()
-                    guard let text = String(data: data, encoding: .utf8) else { continue }
+                    guard let data = try? Data(contentsOf: transcriptPath, options: .alwaysMapped) else { continue }
                     
                     var currentTier: String = "flash"
                     
-                    for line in text.split(separator: "\n") {
-                        if line.contains("USER_SETTINGS_CHANGE") || line.contains("Model Selection") {
-                            let lower = line.lowercased()
-                            if lower.contains("hydrogen") {
-                                currentTier = "hydrogen"
-                            } else if lower.contains("argon") {
-                                currentTier = "argon"
-                            } else if lower.contains("claude") {
-                                currentTier = "claude"
-                            } else if lower.contains("flash") {
-                                currentTier = "flash"
-                            } else if lower.contains("pro") {
-                                currentTier = "argon"
-                            }
-                        }
+                    data.withUnsafeBytes { rawBuffer in
+                        guard let ptr = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                        let totalBytes = rawBuffer.count
+                        var lineStart = 0
                         
-                        // Count user prompts (USER_INPUT)
-                        if line.contains("\"type\":\"USER_INPUT\"") {
-                            guard let lineData = line.data(using: .utf8),
-                                  let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                                  let createdAtStr = json["created_at"] as? String else {
-                                continue
+                        while lineStart < totalBytes {
+                            var lineEnd = lineStart
+                            while lineEnd < totalBytes && ptr[lineEnd] != 10 { // 10 is '\n'
+                                lineEnd += 1
                             }
                             
-                            guard let date = isoFormatter.date(from: createdAtStr) ?? fallbackIsoFormatter.date(from: createdAtStr) else {
-                                continue
-                            }
-                            
-                            let rawWeekday = calendar.component(.weekday, from: date)
-                            // Convert Sunday=1, Monday=2 -> Monday=0 .. Sunday=6
-                            let monIndex = (rawWeekday + 5) % 7
-                            
-                            if date >= sevenDaysAgo {
-                                agyWkCount += 1
-                                agyWkDays[monIndex, default: 0] += 1
+                            let lineLen = lineEnd - lineStart
+                            if lineLen > 0 {
+                                let linePtr = ptr + lineStart
                                 
-                                switch currentTier {
-                                case "hydrogen":
-                                    hydrogenWkCount += 1
-                                    hydrogenWkDays[monIndex, default: 0] += 1
-                                case "argon":
-                                    argonWkCount += 1
-                                    argonWkDays[monIndex, default: 0] += 1
-                                case "claude":
-                                    claudeWkCount += 1
-                                    claudeWkDays[monIndex, default: 0] += 1
-                                case "flash":
-                                    flashWkCount += 1
-                                    flashWkDays[monIndex, default: 0] += 1
-                                default:
-                                    flashWkCount += 1
-                                    flashWkDays[monIndex, default: 0] += 1
+                                // Check for model settings change
+                                if memmem(linePtr, lineLen, settingsNeedle, settingsNeedle.count) != nil ||
+                                   memmem(linePtr, lineLen, modelSelectionNeedle, modelSelectionNeedle.count) != nil {
+                                    let lineStr = String(decoding: UnsafeBufferPointer(start: linePtr, count: lineLen), as: UTF8.self).lowercased()
+                                    if lineStr.contains("hydrogen") {
+                                        currentTier = "hydrogen"
+                                    } else if lineStr.contains("argon") {
+                                        currentTier = "argon"
+                                    } else if lineStr.contains("claude") {
+                                        currentTier = "claude"
+                                    } else if lineStr.contains("flash") {
+                                        currentTier = "flash"
+                                    } else if lineStr.contains("pro") {
+                                        currentTier = "argon"
+                                    }
+                                }
+                                
+                                // Count user prompts (USER_INPUT)
+                                if memmem(linePtr, lineLen, userInputNeedle, userInputNeedle.count) != nil {
+                                    if let matchRaw = memmem(linePtr, lineLen, createdAtNeedle, createdAtNeedle.count) {
+                                        let createdMatch = UnsafeRawPointer(matchRaw).assumingMemoryBound(to: UInt8.self)
+                                        let startOfTime = createdMatch.advanced(by: createdAtNeedle.count)
+                                        let remaining = lineLen - (startOfTime - linePtr)
+                                        // Scan until ending quote
+                                        var timeLen = 0
+                                        while timeLen < remaining && startOfTime[timeLen] != 34 { // 34 is '"'
+                                            timeLen += 1
+                                        }
+                                        if timeLen > 0 {
+                                            let dateStr = String(decoding: UnsafeBufferPointer(start: startOfTime, count: timeLen), as: UTF8.self)
+                                            if let date = isoFormatter.date(from: dateStr) ?? fallbackIsoFormatter.date(from: dateStr) {
+                                                let rawWeekday = calendar.component(.weekday, from: date)
+                                                let monIndex = (rawWeekday + 5) % 7
+                                                
+                                                if date >= sevenDaysAgo {
+                                                    agyWkCount += 1
+                                                    agyWkDays[monIndex, default: 0] += 1
+                                                    
+                                                    switch currentTier {
+                                                    case "hydrogen":
+                                                        hydrogenWkCount += 1
+                                                        hydrogenWkDays[monIndex, default: 0] += 1
+                                                    case "argon":
+                                                        argonWkCount += 1
+                                                        argonWkDays[monIndex, default: 0] += 1
+                                                    case "claude":
+                                                        claudeWkCount += 1
+                                                        claudeWkDays[monIndex, default: 0] += 1
+                                                    case "flash":
+                                                        flashWkCount += 1
+                                                        flashWkDays[monIndex, default: 0] += 1
+                                                    default:
+                                                        flashWkCount += 1
+                                                        flashWkDays[monIndex, default: 0] += 1
+                                                    }
+                                                }
+                                                
+                                                if date >= todayStart {
+                                                    agyDailyCount += 1
+                                                    
+                                                    switch currentTier {
+                                                    case "hydrogen":
+                                                        hydrogenDailyCount += 1
+                                                    case "argon":
+                                                        argonDailyCount += 1
+                                                    case "claude":
+                                                        claudeDailyCount += 1
+                                                    case "flash":
+                                                        flashDailyCount += 1
+                                                    default:
+                                                        flashDailyCount += 1
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             
-                            if date >= todayStart {
-                                agyDailyCount += 1
-                                
-                                switch currentTier {
-                                case "hydrogen":
-                                    hydrogenDailyCount += 1
-                                case "argon":
-                                    argonDailyCount += 1
-                                case "claude":
-                                    claudeDailyCount += 1
-                                case "flash":
-                                    flashDailyCount += 1
-                                default:
-                                    flashDailyCount += 1
-                                }
-                            }
+                            lineStart = lineEnd + 1
                         }
                     }
                 }

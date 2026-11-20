@@ -69,8 +69,8 @@ public final class UsageStore: ObservableObject {
     }
     
     private func startLiveTimers() {
-        // Auto-refresh from transcript files every 30 seconds
-        pollTimer = Timer.publish(every: 30.0, on: .main, in: .common)
+        // Auto-refresh from transcript files every 60 seconds
+        pollTimer = Timer.publish(every: 60.0, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.refreshRealData()
