@@ -81,15 +81,7 @@ public enum GeminiUsageProvider {
         let clientId = json["client_id"] as? String
         let clientSecret = json["client_secret"] as? String
         
-        var expiryDate: Date? = nil
-        if let rawExpiry = json["expiry_date"] as? Double {
-            let seconds = rawExpiry > 1e12 ? rawExpiry / 1000.0 : rawExpiry
-            expiryDate = Date(timeIntervalSince1970: seconds)
-        } else if let rawExpiry = json["expiry_date"] as? Int {
-            let d = Double(rawExpiry)
-            let seconds = d > 1e12 ? d / 1000.0 : d
-            expiryDate = Date(timeIntervalSince1970: seconds)
-        }
+        let expiryDate = TimestampParsing.parseJSONTimestamp(json["expiry_date"])
         
         return OAuthCreds(
             accessToken: accessToken,
@@ -193,44 +185,73 @@ public enum GeminiUsageProvider {
         
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let rawBuckets = json["buckets"] as? [[String: Any]] else {
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 return nil
             }
-            
-            var byModel: [String: QuotaBucket] = [:]
-            for obj in rawBuckets {
-                guard let modelId = obj["modelId"] as? String, !modelId.isEmpty else { continue }
-                guard let rf = obj["remainingFraction"] as? Double else { continue }
-                
-                let usedPercent = (1.0 - rf) * 100.0
-                let resetDate = (obj["resetTime"] as? String).flatMap(parseISO8601)
-                let candidate = QuotaBucket(
-                    id: modelId,
-                    label: modelId,
-                    usedPercent: usedPercent,
-                    resetTime: resetDate
-                )
-                
-                // Keep highest usedPercent if multiple tokenType buckets share a modelId
-                if let existing = byModel[modelId] {
-                    if candidate.usedPercent > existing.usedPercent {
-                        byModel[modelId] = candidate
-                    }
-                } else {
-                    byModel[modelId] = candidate
-                }
-            }
-            
-            return byModel.values.sorted { a, b in
-                let rankA = modelSortRank(a.label)
-                let rankB = modelSortRank(b.label)
-                if rankA != rankB { return rankA < rankB }
-                return a.label < b.label
-            }
+            return parseUserQuotaBuckets(from: data)
         } catch {
             return nil
+        }
+    }
+    
+    internal static func parseUserQuotaBuckets(from data: Data, now: Date = Date()) -> [QuotaBucket]? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawBuckets = json["buckets"] as? [[String: Any]] else {
+            return nil
+        }
+        
+        var byModel: [String: QuotaBucket] = [:]
+        for obj in rawBuckets {
+            guard let modelId = obj["modelId"] as? String, !modelId.isEmpty else { continue }
+            guard let rf = obj["remainingFraction"] as? Double else { continue }
+            
+            let usedPercent = (1.0 - rf) * 100.0
+            let resetDate = ["resetTime", "reset_time", "resetsAt", "resetAt"]
+                .lazy
+                .compactMap { TimestampParsing.parseJSONTimestamp(obj[$0]) }
+                .first
+            let candidate = QuotaBucket(
+                id: modelId,
+                label: modelId,
+                usedPercent: usedPercent,
+                resetTime: resetDate
+            )
+            
+            // Keep highest usedPercent if multiple tokenType buckets share a modelId;
+            // on ties, prefer a non-nil resetTime and the earliest upcoming reset.
+            if let existing = byModel[modelId] {
+                if shouldPrefer(candidate, over: existing, now: now) {
+                    byModel[modelId] = candidate
+                }
+            } else {
+                byModel[modelId] = candidate
+            }
+        }
+        
+        return byModel.values.sorted { a, b in
+            let rankA = modelSortRank(a.label)
+            let rankB = modelSortRank(b.label)
+            if rankA != rankB { return rankA < rankB }
+            return a.label < b.label
+        }
+    }
+    
+    private static func shouldPrefer(_ candidate: QuotaBucket, over existing: QuotaBucket, now: Date) -> Bool {
+        if candidate.usedPercent != existing.usedPercent {
+            return candidate.usedPercent > existing.usedPercent
+        }
+        switch (candidate.resetTime, existing.resetTime) {
+        case (.some, nil):
+            return true
+        case (nil, .some), (nil, nil):
+            return false
+        case (let candDate?, let existDate?):
+            let candFuture = candDate > now
+            let existFuture = existDate > now
+            if candFuture != existFuture {
+                return candFuture
+            }
+            return candFuture ? (candDate < existDate) : (candDate > existDate)
         }
     }
     
@@ -383,7 +404,7 @@ public enum GeminiUsageProvider {
     
     private static func extractTimestamp(from obj: [String: Any]) -> Date? {
         for key in ["timestamp", "created_at", "createdAt", "time"] {
-            if let str = obj[key] as? String, let d = parseISO8601(str) {
+            if let d = TimestampParsing.parseJSONTimestamp(obj[key]) {
                 return d
             }
         }
@@ -409,15 +430,6 @@ public enum GeminiUsageProvider {
     }
     
     // MARK: - Helpers
-    
-    private static func parseISO8601(_ str: String) -> Date? {
-        let f1 = ISO8601DateFormatter()
-        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f1.date(from: str) { return d }
-        let f2 = ISO8601DateFormatter()
-        f2.formatOptions = [.withInternetDateTime]
-        return f2.date(from: str)
-    }
     
     private static func urlEncode(_ str: String) -> String {
         str.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? str

@@ -121,10 +121,10 @@ public final class GeminiWebSessionManager: NSObject, WKNavigationDelegate, NSWi
                     const resp = await origFetch.apply(this, args);
                     try {
                         const url = (typeof args[0] === 'string') ? args[0] : (args[0] && args[0].url) || '';
-                        if (url.includes('executeQuery') || url.includes('UsagePageQuery') || url.includes('GetUsageInfo')) {
+                        if (url.includes('executeQuery') || url.includes('UsagePageQuery') || url.includes('GetUsageInfo') || url.includes('getUsageInfo')) {
                             const clone = resp.clone();
                             clone.text().then(t => {
-                                if (t.includes('GXU_') || t.includes('remaining') || t.includes('used')) {
+                                if (t.includes('GXU_') || t.includes('windowRefreshesAt') || t.includes('percentageUsed') || t.includes('remaining') || t.includes('used')) {
                                     window.__geminiUsagePayloads.push(t);
                                 }
                             }).catch(() => {});
@@ -170,33 +170,48 @@ public final class GeminiWebSessionManager: NSObject, WKNavigationDelegate, NSWi
             return .needsSignIn(message: "Gemini session expired — sign in again")
         }
         
-        // 1. Check intercepted GraphQL payloads
+        let domText = (try? await webView.evaluateJavaScript("document.body ? document.body.innerText : ''") as? String) ?? ""
+        
+        // 1. Check intercepted GraphQL payloads (exact ISO 8601 UTC timestamps)
         if let payloads = try? await webView.evaluateJavaScript("window.__geminiUsagePayloads || []") as? [String] {
             for raw in payloads {
-                if let status = Self.parseGraphQLPayload(raw) {
+                if var status = Self.parseGraphQLPayload(raw) {
+                    if !domText.isEmpty {
+                        status = Self.enrichGraphQLStatus(status, withRenderedText: domText)
+                    }
                     return applyCachedResets(to: status)
                 }
             }
         }
         
         // 2. Fallback: parse rendered DOM text on gemini.google.com/usage
-        if let text = try? await webView.evaluateJavaScript("document.body ? document.body.innerText : ''") as? String,
-           let status = Self.parseRenderedUsageText(text) {
+        if !domText.isEmpty, let status = Self.parseRenderedUsageText(domText) {
             return applyCachedResets(to: status)
         }
         
         return nil
     }
     
-    private func applyCachedResets(to status: ProviderStatus) -> ProviderStatus {
+    internal func resetCachedResetsForTesting() {
+        lastKnownResetTimes.removeAll()
+        lastKnownResetLabels.removeAll()
+    }
+    
+    internal func applyCachedResets(to status: ProviderStatus, now: Date = Date()) -> ProviderStatus {
         guard case .loaded(let plan, let account, let groups, let note) = status else {
             return status
         }
-        let now = Date()
         let updatedGroups = groups.map { group -> QuotaGroup in
             let updatedBuckets = group.buckets.map { bucket -> QuotaBucket in
+                let isFiveHour = bucket.id == "gemini-app-5h"
+                let maxAllowedDate = isFiveHour ? now.addingTimeInterval(TimestampParsing.fiveHourMaxWindow) : nil
+                
                 var resolvedDate = bucket.resetTime
                 var resolvedLabel = bucket.resetLabel
+                if let date = resolvedDate, let maxAllowed = maxAllowedDate, date > maxAllowed {
+                    resolvedDate = nil
+                    resolvedLabel = nil
+                }
                 
                 if let date = resolvedDate {
                     lastKnownResetTimes[bucket.id] = date
@@ -205,19 +220,32 @@ public final class GeminiWebSessionManager: NSObject, WKNavigationDelegate, NSWi
                     } else {
                         lastKnownResetLabels.removeValue(forKey: bucket.id)
                     }
-                } else if let label = resolvedLabel {
-                    lastKnownResetLabels[bucket.id] = label
-                    if let cachedDate = lastKnownResetTimes[bucket.id],
-                       cachedDate > now.addingTimeInterval(-900) {
-                        resolvedDate = cachedDate
-                    }
+                } else if bucket.usedPercent <= 0.1 {
+                    // Fresh / unused window: clear any stale cache from the previous window.
+                    lastKnownResetTimes.removeValue(forKey: bucket.id)
+                    lastKnownResetLabels.removeValue(forKey: bucket.id)
                 } else {
-                    if let cachedDate = lastKnownResetTimes[bucket.id],
-                       cachedDate > now.addingTimeInterval(-900) {
-                        resolvedDate = cachedDate
-                    }
-                    if resolvedDate == nil, let cachedLabel = lastKnownResetLabels[bucket.id] {
-                        resolvedLabel = cachedLabel
+                    let cachedDate = lastKnownResetTimes[bucket.id]
+                    let graceFloor = bucket.usedPercent >= 95 ? now.addingTimeInterval(-300) : now
+                    let cacheStillValid: Bool = {
+                        guard let cached = cachedDate, cached > graceFloor else { return false }
+                        if let maxAllowed = maxAllowedDate, cached > maxAllowed { return false }
+                        return true
+                    }()
+                    
+                    if cacheStillValid, let cached = cachedDate {
+                        resolvedDate = cached
+                        if let label = resolvedLabel {
+                            lastKnownResetLabels[bucket.id] = label
+                        }
+                    } else {
+                        // Purge expired cache entries so stale labels/dates never linger.
+                        lastKnownResetTimes.removeValue(forKey: bucket.id)
+                        if resolvedLabel == nil {
+                            lastKnownResetLabels.removeValue(forKey: bucket.id)
+                        } else if let label = resolvedLabel {
+                            lastKnownResetLabels[bucket.id] = label
+                        }
                     }
                 }
                 
@@ -295,63 +323,147 @@ public final class GeminiWebSessionManager: NSObject, WKNavigationDelegate, NSWi
     
     // MARK: - Parsers
     
-    private static func parseGraphQLPayload(_ raw: String) -> ProviderStatus? {
-        guard let data = raw.data(using: .utf8),
+    private static let graphQLResetKeys: [String] = [
+        "windowRefreshesAt", "window_refreshes_at",
+        "refreshesAt", "refreshes_at",
+        "windowResetAt", "window_reset_at",
+        "resetTime", "reset_time",
+        "resetsAt", "resets_at",
+        "resetAt", "reset_at",
+        "nextResetTime", "next_reset_time",
+        "refreshTime", "refresh_time",
+        "resetTimestamp", "reset_timestamp",
+        "nextResetAt", "next_reset_at",
+        "limitResetTime", "limit_reset_time"
+    ]
+    
+    private enum ExtractedPercent {
+        case directPercent(Double)         // already 0...100 (e.g. percentUsed, usedPercent, remainingPercent)
+        case fraction(Double)              // 0...1 (e.g. usedFraction, remainingFraction)
+        case ambiguousPercent(Double, exhaustedHint: Bool) // percentageUsed (can be 0...1 or 0...100 depending on API version)
+    }
+    
+    private struct GraphQLPoolRecord {
+        let percent: ExtractedPercent?
+        let resetDate: Date?
+    }
+    
+    internal static func parseGraphQLPayload(_ raw: String) -> ProviderStatus? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix(")]}'") {
+            cleaned = String(cleaned.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let data = cleaned.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) else {
             return nil
         }
         
-        var fiveHourPercent: Double?
-        var fiveHourReset: Date?
-        var weeklyPercent: Double?
-        var weeklyReset: Date?
+        var fiveHourRecord: GraphQLPoolRecord?
+        var weeklyRecord: GraphQLPoolRecord?
         var planName: String?
+        
+        func poolType(of dict: [String: Any]) -> String? {
+            for key in ["poolType", "pool_type", "windowType", "window_type", "quotaWindow", "quota_window", "quotaType", "type", "id", "window"] {
+                if let s = dict[key] as? String, !s.isEmpty {
+                    let upper = s.uppercased()
+                    if upper.contains("GXU_FIVE_HOURLY") || upper.contains("FIVE_HOUR") || upper.contains("FIVE_HOURLY") {
+                        return "5h"
+                    }
+                    if upper.contains("GXU_WEEKLY") || upper.contains("WEEKLY") {
+                        return "weekly"
+                    }
+                }
+            }
+            return nil
+        }
+        
+        func numericValue(_ value: Any?) -> Double? {
+            guard let num = value as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else {
+                if let str = value as? String {
+                    return Double(str.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                return nil
+            }
+            return num.doubleValue
+        }
+        
+        func hasExhaustedHint(_ dict: [String: Any]) -> Bool {
+            if let b = dict["isExhausted"] as? Bool, b { return true }
+            if let b = dict["limitReached"] as? Bool, b { return true }
+            if let status = (dict["status"] as? String) ?? (dict["state"] as? String) {
+                let u = status.uppercased()
+                if u.contains("EXHAUST") || u.contains("REACHED") || u.contains("DEPLETED") {
+                    return true
+                }
+            }
+            return false
+        }
+        
+        // Extract percent and reset timestamp from a matched pool dict and its nested
+        // non-pool sub-objects (such as `gxu: { windowRefreshesAt: ... }`).
+        func extractPoolFields(from dict: [String: Any]) -> (percent: ExtractedPercent?, resetDate: Date?) {
+            var percent: ExtractedPercent?
+            var resetDate: Date?
+            let exhausted = hasExhaustedHint(dict)
+            
+            // 1. Direct percentage/fraction keys on this dict
+            if let v = numericValue(dict["percentUsed"]) ?? numericValue(dict["usedPercent"])
+                ?? numericValue(dict["percent_used"]) ?? numericValue(dict["used_percent"]) {
+                percent = .directPercent(v)
+            } else if let v = numericValue(dict["percentageUsed"]) ?? numericValue(dict["percentage_used"]) {
+                percent = .ambiguousPercent(v, exhaustedHint: exhausted)
+            } else if let frac = numericValue(dict["usedFraction"]) ?? numericValue(dict["used_fraction"]) {
+                percent = .fraction(frac)
+            } else if let rem = numericValue(dict["remainingFraction"]) ?? numericValue(dict["remaining_fraction"]) {
+                percent = .fraction(1.0 - rem)
+            } else if let remPct = numericValue(dict["remainingPercent"]) ?? numericValue(dict["remainingPercentage"]) {
+                percent = remPct <= 1.0 && remPct > 0 ? .fraction(1.0 - remPct) : .directPercent(100.0 - remPct)
+            }
+            
+            // 2. Direct reset timestamp keys on this dict
+            for key in graphQLResetKeys {
+                if let d = TimestampParsing.parseJSONTimestamp(dict[key]) {
+                    resetDate = d
+                    break
+                }
+            }
+            
+            // 3. Recurse into nested sub-objects (e.g. `gxu`, `resetInfo`, `window`) that are not sibling pools
+            for (_, val) in dict {
+                guard percent == nil || resetDate == nil else { break }
+                if let subDict = val as? [String: Any], poolType(of: subDict) == nil {
+                    let sub = extractPoolFields(from: subDict)
+                    if percent == nil { percent = sub.percent }
+                    if resetDate == nil { resetDate = sub.resetDate }
+                }
+            }
+            
+            return (percent, resetDate)
+        }
         
         func walk(_ node: Any) {
             if let dict = node as? [String: Any] {
-                let typeStr = (dict["windowType"] as? String)
-                    ?? (dict["quotaWindow"] as? String)
-                    ?? (dict["type"] as? String)
-                    ?? (dict["id"] as? String)
-                    ?? ""
-                
-                if let p = (dict["planName"] as? String) ?? (dict["tier"] as? String), !p.isEmpty {
+                if let p = (dict["planName"] as? String)
+                    ?? (dict["plan_name"] as? String)
+                    ?? (dict["tier"] as? String)
+                    ?? (dict["subscriptionTier"] as? String),
+                   !p.isEmpty {
                     planName = p
                 }
                 
-                let percentUsed: Double? = {
-                    if let pct = dict["percentUsed"] as? Double { return pct }
-                    if let pct = dict["usedPercent"] as? Double { return pct }
-                    if let pct = dict["percentUsed"] as? Int { return Double(pct) }
-                    if let pct = dict["usedPercent"] as? Int { return Double(pct) }
-                    if let frac = dict["usedFraction"] as? Double { return frac * 100.0 }
-                    if let frac = dict["usedFraction"] as? Int { return Double(frac) * 100.0 }
-                    if let rem = dict["remainingFraction"] as? Double { return (1.0 - rem) * 100.0 }
-                    if let rem = dict["remainingFraction"] as? Int { return Double(1 - rem) * 100.0 }
-                    return nil
-                }()
-                
-                let resetDate: Date? = {
-                    for key in ["resetTime", "resetsAt", "resetAt", "nextResetTime", "refreshTime", "resetTimestamp", "nextResetAt", "limitResetTime"] {
-                        if let str = dict[key] as? String, let d = parseISO8601(str) { return d }
-                        if let ts = dict[key] as? Double {
-                            return Date(timeIntervalSince1970: ts > 1e12 ? ts / 1000.0 : ts)
-                        }
-                        if let ts = dict[key] as? Int {
-                            let d = Double(ts)
-                            return Date(timeIntervalSince1970: d > 1e12 ? d / 1000.0 : d)
-                        }
+                if let kind = poolType(of: dict) {
+                    let extracted = extractPoolFields(from: dict)
+                    if kind == "5h" {
+                        fiveHourRecord = GraphQLPoolRecord(
+                            percent: extracted.percent ?? fiveHourRecord?.percent,
+                            resetDate: extracted.resetDate ?? fiveHourRecord?.resetDate
+                        )
+                    } else if kind == "weekly" {
+                        weeklyRecord = GraphQLPoolRecord(
+                            percent: extracted.percent ?? weeklyRecord?.percent,
+                            resetDate: extracted.resetDate ?? weeklyRecord?.resetDate
+                        )
                     }
-                    return nil
-                }()
-                
-                let upper = typeStr.uppercased()
-                if upper.contains("GXU_FIVE_HOURLY") || upper.contains("FIVE_HOUR") {
-                    if let pct = percentUsed { fiveHourPercent = pct }
-                    if let r = resetDate { fiveHourReset = r }
-                } else if upper.contains("GXU_WEEKLY") || upper.contains("WEEKLY") {
-                    if let pct = percentUsed { weeklyPercent = pct }
-                    if let r = resetDate { weeklyReset = r }
                 }
                 
                 for (_, val) in dict {
@@ -366,21 +478,53 @@ public final class GeminiWebSessionManager: NSObject, WKNavigationDelegate, NSWi
         
         walk(json)
         
+        // Determine whether ambiguous `percentageUsed` values in this payload use [0, 1] or [0, 100].
+        let ambiguousValues: [Double] = [fiveHourRecord?.percent, weeklyRecord?.percent].compactMap { item in
+            if case .ambiguousPercent(let v, _) = item { return v }
+            return nil
+        }
+        let payloadUsesFractionScale = ambiguousValues.contains(where: { $0 > 0 && $0 < 1 })
+        let payloadUsesHundredScale = ambiguousValues.contains(where: { $0 > 1 })
+        
+        func resolvePercent(_ extracted: ExtractedPercent?) -> Double? {
+            guard let extracted = extracted else { return nil }
+            switch extracted {
+            case .directPercent(let v):
+                return (v > 0 && v < 1) ? v * 100.0 : v
+            case .fraction(let f):
+                return f * 100.0
+            case .ambiguousPercent(let v, let exhaustedHint):
+                if payloadUsesFractionScale {
+                    return v * 100.0
+                }
+                if payloadUsesHundredScale {
+                    return v
+                }
+                if v > 0 && v < 1 {
+                    return v * 100.0
+                }
+                if v == 1.0 && exhaustedHint {
+                    return 100.0
+                }
+                return v
+            }
+        }
+        
         var buckets: [QuotaBucket] = []
-        if let five = fiveHourPercent {
+        if let five = resolvePercent(fiveHourRecord?.percent) {
             buckets.append(QuotaBucket(
                 id: "gemini-app-5h",
                 label: "5-Hour",
                 usedPercent: five,
-                resetTime: fiveHourReset
+                resetTime: fiveHourRecord?.resetDate
             ))
         }
-        if let week = weeklyPercent {
+        if let week = resolvePercent(weeklyRecord?.percent) {
             buckets.append(QuotaBucket(
                 id: "gemini-app-weekly",
                 label: "Weekly",
                 usedPercent: week,
-                resetTime: weeklyReset
+                resetTime: weeklyRecord?.resetDate
             ))
         }
         
@@ -389,7 +533,67 @@ public final class GeminiWebSessionManager: NSObject, WKNavigationDelegate, NSWi
         return .loaded(plan: planName, account: nil, groups: [group])
     }
     
-    private static func parseRenderedUsageText(_ text: String) -> ProviderStatus? {
+    internal static func enrichGraphQLStatus(
+        _ status: ProviderStatus,
+        withRenderedText text: String,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> ProviderStatus {
+        guard case .loaded(let plan, let account, let groups, let note) = status else {
+            return status
+        }
+        let resolvedPlan = plan ?? extractPlanName(from: text)
+        let needsResetFallback = groups.flatMap(\.buckets).contains { $0.resetTime == nil }
+        guard resolvedPlan != plan || needsResetFallback else {
+            return status
+        }
+        
+        var domBucketsById: [String: QuotaBucket] = [:]
+        if needsResetFallback,
+           case .loaded(_, _, let domGroups, _) = parseRenderedUsageText(text, now: now, calendar: calendar) {
+            for b in domGroups.flatMap(\.buckets) {
+                domBucketsById[b.id] = b
+            }
+        }
+        
+        let enrichedGroups = groups.map { group -> QuotaGroup in
+            let updatedBuckets = group.buckets.map { bucket -> QuotaBucket in
+                guard bucket.resetTime == nil, let domBucket = domBucketsById[bucket.id] else {
+                    return bucket
+                }
+                return QuotaBucket(
+                    id: bucket.id,
+                    label: bucket.label,
+                    usedPercent: bucket.usedPercent,
+                    resetTime: domBucket.resetTime,
+                    resetLabel: bucket.resetLabel ?? domBucket.resetLabel
+                )
+            }
+            return QuotaGroup(id: group.id, title: group.title, buckets: updatedBuckets)
+        }
+        
+        return .loaded(plan: resolvedPlan, account: account, groups: enrichedGroups, note: note)
+    }
+    
+    internal static func extractPlanName(from text: String) -> String? {
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        for line in lines {
+            let l = line.lowercased()
+            if l == "pro" || l == "ultra" || l == "plus" || l == "google ai pro" || l == "google ai ultra" {
+                return line
+            }
+        }
+        return nil
+    }
+    
+    internal static func parseRenderedUsageText(
+        _ text: String,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> ProviderStatus? {
         let lower = text.lowercased()
         guard lower.contains("% used") || lower.contains("limit reached") || lower.contains("reached your limit") else { return nil }
         
@@ -412,18 +616,31 @@ public final class GeminiWebSessionManager: NSObject, WKNavigationDelegate, NSWi
             if l == "pro" || l == "ultra" || l == "plus" || l == "google ai pro" || l == "google ai ultra" {
                 planName = line
             }
-            if l.contains("weekly") {
+            
+            let isWeeklyCue = l.contains("weekly") || l.contains("7-day") || l.contains("7 day")
+            let isFiveHourCue = l.contains("5-hour")
+                || l.contains("5 hour")
+                || l.contains("5-hr")
+                || l.contains("current usage")
+                || l.contains("current session")
+                || l.contains("current limit")
+                || l.contains("current window")
+                || l.contains("short-term")
+                || l == "current"
+            
+            if isWeeklyCue && !isFiveHourCue {
                 activeSection = "weekly"
-            } else if l.contains("current") || l.contains("5-hour") || l.contains("5 hour") {
+            } else if isFiveHourCue && !isWeeklyCue {
                 activeSection = "5h"
             }
             
             if let pct = extractPercentUsed(from: line) {
-                let context = (i > 0 ? lines[i - 1].lowercased() : "") + " " + l
-                if context.contains("weekly") || activeSection == "weekly" {
+                let prevLower = i > 0 ? lines[i - 1].lowercased() : ""
+                let context = prevLower + " " + l
+                if context.contains("weekly") || context.contains("7-day") || activeSection == "weekly" {
                     weeklyPercent = pct
                     activeSection = "weekly"
-                } else if context.contains("current") || context.contains("5-hour") || context.contains("5 hour") || fiveHourPercent == nil {
+                } else if isFiveHourCue || context.contains("current") || context.contains("5-hour") || context.contains("5 hour") || fiveHourPercent == nil {
                     fiveHourPercent = pct
                     activeSection = "5h"
                 } else if weeklyPercent == nil {
@@ -438,17 +655,79 @@ public final class GeminiWebSessionManager: NSObject, WKNavigationDelegate, NSWi
                 || l.contains("try again")
             
             if isResetLine {
-                let parsedDate = parseResetPhrase(line)
-                if parsedDate != nil || l.contains("reset") || l.contains("refresh") {
-                    if activeSection == "weekly" && weeklyResetDate == nil && weeklyResetLabel == nil {
-                        weeklyResetDate = parsedDate
-                        weeklyResetLabel = line
+                let targetSection: String?
+                if isWeeklyCue && !isFiveHourCue {
+                    targetSection = "weekly"
+                } else if isFiveHourCue && !isWeeklyCue {
+                    targetSection = "5h"
+                } else if let active = activeSection {
+                    targetSection = active
+                } else if fiveHourPercent != nil && weeklyPercent == nil {
+                    targetSection = "5h"
+                } else if weeklyPercent != nil && fiveHourPercent == nil {
+                    targetSection = "weekly"
+                } else {
+                    targetSection = nil
+                }
+                
+                let maxDur: TimeInterval? = (targetSection == "5h") ? TimestampParsing.fiveHourMaxWindow : nil
+                let parsedDate = TimestampParsing.parseResetPhrase(
+                    line,
+                    now: now,
+                    calendar: calendar,
+                    maxExpectedDuration: maxDur
+                )
+                
+                let looksLikeStatusLine = l.hasPrefix("reset")
+                    || l.hasPrefix("refresh")
+                    || l.contains("resets ")
+                    || l.contains("refreshes ")
+                    || l.contains("available again")
+                    || l.contains("try again")
+                let isExplanatoryProse = l.contains("every 5 hours")
+                    || l.contains("every week")
+                    || l.contains("learn more")
+                    || l.contains("how usage")
+                
+                guard parsedDate != nil || (looksLikeStatusLine && !isExplanatoryProse) else {
+                    continue
+                }
+                
+                switch targetSection {
+                case "5h":
+                    // Reject dates that are clearly outside a 5-hour window (e.g. a multi-day weekly date).
+                    if let d = parsedDate, d.timeIntervalSince(now) > TimestampParsing.fiveHourMaxWindow {
+                        continue
+                    }
+                    if let d = parsedDate {
+                        if fiveHourResetDate == nil {
+                            fiveHourResetDate = d
+                            fiveHourResetLabel = line
+                        }
                     } else if fiveHourResetDate == nil && fiveHourResetLabel == nil {
-                        fiveHourResetDate = parsedDate
                         fiveHourResetLabel = line
+                    }
+                    
+                case "weekly":
+                    if let d = parsedDate {
+                        if weeklyResetDate == nil {
+                            weeklyResetDate = d
+                            weeklyResetLabel = line
+                        }
                     } else if weeklyResetDate == nil && weeklyResetLabel == nil {
-                        weeklyResetDate = parsedDate
                         weeklyResetLabel = line
+                    }
+                    
+                default:
+                    // Unscoped fallback only if a parsed date clearly fits one bucket.
+                    if let d = parsedDate {
+                        if d.timeIntervalSince(now) <= TimestampParsing.fiveHourMaxWindow, fiveHourResetDate == nil {
+                            fiveHourResetDate = d
+                            fiveHourResetLabel = line
+                        } else if d.timeIntervalSince(now) > TimestampParsing.fiveHourMaxWindow, weeklyResetDate == nil {
+                            weeklyResetDate = d
+                            weeklyResetLabel = line
+                        }
                     }
                 }
             }
@@ -479,114 +758,6 @@ public final class GeminiWebSessionManager: NSObject, WKNavigationDelegate, NSWi
         return .loaded(plan: planName, account: nil, groups: [group])
     }
     
-    private static func parseResetPhrase(_ line: String, now: Date = Date()) -> Date? {
-        let lower = line.lowercased()
-        
-        // 1. Relative durations (e.g. "Resets in 2d 5h", "Resets in 1h 45m", "in 30 minutes")
-        let relPatterns: [(String, Double)] = [
-            (#"(\d+)\s*d(?:ay)?s?"#, 86400),
-            (#"(\d+)\s*h(?:our|r)?s?"#, 3600),
-            (#"(\d+)\s*m(?:inute|in)?s?"#, 60)
-        ]
-        if lower.contains(" in ") || lower.hasPrefix("in ") {
-            var totalSeconds: Double = 0
-            var matchedAny = false
-            for (pattern, multiplier) in relPatterns {
-                if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-                   let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
-                   let range = Range(match.range(at: 1), in: lower),
-                   let val = Double(lower[range]) {
-                    totalSeconds += val * multiplier
-                    matchedAny = true
-                }
-            }
-            if matchedAny && totalSeconds > 0 {
-                return now.addingTimeInterval(totalSeconds)
-            }
-        }
-        
-        // 2. Strip common leading phrases and try exact date/time formats
-        var cleaned = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        for prefix in [
-            "Resets at ", "Resets on ", "Resets ", "resets at ", "resets on ", "resets ",
-            "Refreshes at ", "Refreshes on ", "Refreshes ", "refreshes at ", "refreshes on ", "refreshes ",
-            "Available again at ", "Available again on ", "available again at ", "available again on ",
-            "Try again at ", "try again at "
-        ] {
-            if let range = cleaned.range(of: prefix, options: .caseInsensitive) {
-                cleaned = String(cleaned[range.upperBound...]).trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ".,;:")))
-                break
-            }
-        }
-        
-        let calendar = Calendar.current
-        let timeFormats = ["h:mm a", "h:mma", "HH:mm"]
-        for fmt in timeFormats {
-            let df = DateFormatter()
-            df.locale = Locale(identifier: "en_US_POSIX")
-            df.dateFormat = fmt
-            if let parsedTime = df.date(from: cleaned) {
-                let comps = calendar.dateComponents([.hour, .minute], from: parsedTime)
-                if var candidate = calendar.date(bySettingHour: comps.hour ?? 0, minute: comps.minute ?? 0, second: 0, of: now) {
-                    if candidate <= now {
-                        candidate = calendar.date(byAdding: .day, value: 1, to: candidate) ?? candidate
-                    }
-                    return candidate
-                }
-            }
-        }
-        
-        let dateTimeFormats = [
-            "MMM d 'at' h:mm a",
-            "MMMM d 'at' h:mm a",
-            "MMM d, h:mm a",
-            "MMMM d, h:mm a",
-            "MMM d h:mm a",
-            "EEE 'at' h:mm a",
-            "EEEE 'at' h:mm a"
-        ]
-        let currentYear = calendar.component(.year, from: now)
-        for fmt in dateTimeFormats {
-            let df = DateFormatter()
-            df.locale = Locale(identifier: "en_US_POSIX")
-            df.defaultDate = now
-            df.dateFormat = fmt
-            if let parsed = df.date(from: cleaned) {
-                var comps = calendar.dateComponents([.month, .day, .hour, .minute], from: parsed)
-                comps.year = currentYear
-                if var candidate = calendar.date(from: comps) {
-                    if candidate < now.addingTimeInterval(-86400) {
-                        comps.year = currentYear + 1
-                        candidate = calendar.date(from: comps) ?? candidate
-                    }
-                    return candidate
-                }
-            }
-        }
-        
-        // 3. Last resort: extract an inline clock time like "10:30 AM" inside a longer sentence
-        let inlineTimePattern = #"\b(\d{1,2}:\d{2}\s*[APap][Mm])\b"#
-        if let regex = try? NSRegularExpression(pattern: inlineTimePattern),
-           let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
-           let range = Range(match.range(at: 1), in: line) {
-            let timeStr = String(line[range]).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            let df = DateFormatter()
-            df.locale = Locale(identifier: "en_US_POSIX")
-            df.dateFormat = "h:mm a"
-            if let parsedTime = df.date(from: timeStr) {
-                let comps = calendar.dateComponents([.hour, .minute], from: parsedTime)
-                if var candidate = calendar.date(bySettingHour: comps.hour ?? 0, minute: comps.minute ?? 0, second: 0, of: now) {
-                    if candidate <= now {
-                        candidate = calendar.date(byAdding: .day, value: 1, to: candidate) ?? candidate
-                    }
-                    return candidate
-                }
-            }
-        }
-        
-        return nil
-    }
-    
     private static func extractPercentUsed(from line: String) -> Double? {
         let pattern = #"(\d+(?:\.\d+)?)\s*%\s*used"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
@@ -595,14 +766,5 @@ public final class GeminiWebSessionManager: NSObject, WKNavigationDelegate, NSWi
             return nil
         }
         return Double(line[range])
-    }
-    
-    private static func parseISO8601(_ str: String) -> Date? {
-        let f1 = ISO8601DateFormatter()
-        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f1.date(from: str) { return d }
-        let f2 = ISO8601DateFormatter()
-        f2.formatOptions = [.withInternetDateTime]
-        return f2.date(from: str)
     }
 }

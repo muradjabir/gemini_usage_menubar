@@ -281,7 +281,7 @@ public enum AntigravityUsageProvider {
         return (plan, account)
     }
     
-    private static func parseQuotaSummaryResponse(_ data: Data) -> [QuotaGroup]? {
+    internal static func parseQuotaSummaryResponse(_ data: Data, now: Date = Date()) -> [QuotaGroup]? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
@@ -335,7 +335,7 @@ public enum AntigravityUsageProvider {
             }
         }
         
-        return buildPoolGroup(geminiCandidates: geminiCandidates, claudeCandidates: claudeCandidates)
+        return buildPoolGroup(geminiCandidates: geminiCandidates, claudeCandidates: claudeCandidates, now: now)
     }
     
     private static func parseSingleBucket(_ obj: [String: Any]) -> QuotaBucket? {
@@ -373,8 +373,10 @@ public enum AntigravityUsageProvider {
             rawName = id
         }
         
-        let resetStr = (obj["resetTime"] as? String) ?? (obj["reset_time"] as? String)
-        let resetDate = resetStr.flatMap(parseISO8601)
+        let resetDate = ["resetTime", "reset_time", "resetsAt", "resetAt", "windowRefreshesAt", "refreshTime"]
+            .lazy
+            .compactMap { TimestampParsing.parseJSONTimestamp(obj[$0]) }
+            .first
         
         return QuotaBucket(
             id: id,
@@ -384,7 +386,7 @@ public enum AntigravityUsageProvider {
         )
     }
     
-    private static func parseUserStatusFallbackGroups(_ data: Data) -> [QuotaGroup]? {
+    internal static func parseUserStatusFallbackGroups(_ data: Data, now: Date = Date()) -> [QuotaGroup]? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
@@ -403,7 +405,10 @@ public enum AntigravityUsageProvider {
                   let rf = quotaInfo["remainingFraction"] as? Double else {
                 continue
             }
-            let resetDate = (quotaInfo["resetTime"] as? String).flatMap(parseISO8601)
+            let resetDate = ["resetTime", "reset_time", "resetsAt", "resetAt"]
+                .lazy
+                .compactMap { TimestampParsing.parseJSONTimestamp(quotaInfo[$0]) }
+                .first
             let bucket = QuotaBucket(
                 id: label,
                 label: label,
@@ -419,11 +424,12 @@ public enum AntigravityUsageProvider {
             }
         }
         
-        return buildPoolGroup(geminiCandidates: geminiCandidates, claudeCandidates: claudeCandidates)
+        return buildPoolGroup(geminiCandidates: geminiCandidates, claudeCandidates: claudeCandidates, now: now)
     }
     
     private enum PoolWindow {
         case hourly
+        case daily
         case weekly
         case unknown
     }
@@ -433,13 +439,40 @@ public enum AntigravityUsageProvider {
         if text.contains("week") || text.contains("7d") || text.contains("7-day") {
             return .weekly
         }
-        if text.contains("hour") || text.contains("5h") || text.contains("5-h") || text.contains("1h") || text.contains("daily") || text.contains("1d") {
+        if text.contains("daily") || text.contains("1d") || text.contains("24h") || text.contains("24-hour") || text.contains("24 hour") {
+            return .daily
+        }
+        if text.contains("hour") || text.contains("5h") || text.contains("5-h") || text.contains("1h") {
             return .hourly
         }
         return .unknown
     }
     
-    private static func buildWindowedBuckets(
+    private static func selectRepresentativeBucket(from buckets: [QuotaBucket], now: Date) -> QuotaBucket? {
+        buckets.max { a, b in
+            if a.usedPercent != b.usedPercent {
+                return a.usedPercent < b.usedPercent
+            }
+            switch (a.resetTime, b.resetTime) {
+            case (nil, .some):
+                return true
+            case (.some, nil):
+                return false
+            case (nil, nil):
+                return false
+            case (let da?, let db?):
+                // Prefer the earliest upcoming reset time; if both are past, prefer the most recent.
+                let aFuture = da > now
+                let bFuture = db > now
+                if aFuture != bFuture {
+                    return !aFuture && bFuture
+                }
+                return aFuture ? (da > db) : (da < db)
+            }
+        }
+    }
+    
+    internal static func buildWindowedBuckets(
         poolName: String,
         poolId: String,
         candidates: [QuotaBucket],
@@ -448,57 +481,36 @@ public enum AntigravityUsageProvider {
         guard !candidates.isEmpty else { return [] }
         
         var hourly: [QuotaBucket] = []
+        var daily: [QuotaBucket] = []
         var weekly: [QuotaBucket] = []
-        var unknown: [QuotaBucket] = []
+        var unknownNoDate: [QuotaBucket] = []
         
         for candidate in candidates {
             switch classifyWindow(for: candidate) {
-            case .hourly: hourly.append(candidate)
-            case .weekly: weekly.append(candidate)
-            case .unknown: unknown.append(candidate)
-            }
-        }
-        
-        // If labels didn't specify windows, cluster by reset time so distinct
-        // hourly vs. weekly buckets aren't collapsed into a single bar.
-        if hourly.isEmpty && weekly.isEmpty && unknown.count > 1 {
-            let withDates = unknown.compactMap { b -> (QuotaBucket, Date)? in
-                guard let d = b.resetTime else { return nil }
-                return (b, d)
-            }.sorted { $0.1 < $1.1 }
-            
-            var clusters: [[QuotaBucket]] = []
-            var clusterAnchors: [Date] = []
-            for (bucket, date) in withDates {
-                if let idx = clusterAnchors.firstIndex(where: { abs($0.timeIntervalSince(date)) < 1800 }) {
-                    clusters[idx].append(bucket)
+            case .hourly:
+                hourly.append(candidate)
+            case .daily:
+                daily.append(candidate)
+            case .weekly:
+                weekly.append(candidate)
+            case .unknown:
+                if let reset = candidate.resetTime {
+                    // A 5-hour window cannot reset more than ~6 hours from now.
+                    // Anything beyond 6 hours (including a weekly bucket in its final 24h)
+                    // belongs to the weekly window, not 5-Hour.
+                    if reset.timeIntervalSince(now) <= TimestampParsing.fiveHourMaxWindow {
+                        hourly.append(candidate)
+                    } else {
+                        weekly.append(candidate)
+                    }
                 } else {
-                    clusters.append([bucket])
-                    clusterAnchors.append(date)
+                    unknownNoDate.append(candidate)
                 }
-            }
-            
-            if clusters.count >= 2 {
-                var results: [QuotaBucket] = []
-                for (idx, cluster) in clusters.enumerated() {
-                    guard let worst = cluster.max(by: { $0.usedPercent < $1.usedPercent }) else { continue }
-                    let seconds = clusterAnchors[idx].timeIntervalSince(now)
-                    let isShortWindow = seconds <= 24 * 3600
-                    let suffix = isShortWindow ? "5-Hour" : "Weekly"
-                    let windowId = isShortWindow ? "5h" : "weekly"
-                    results.append(QuotaBucket(
-                        id: "\(poolId)-\(windowId)",
-                        label: "\(poolName) (\(suffix))",
-                        usedPercent: worst.usedPercent,
-                        resetTime: worst.resetTime
-                    ))
-                }
-                return results
             }
         }
         
         var results: [QuotaBucket] = []
-        if let maxHourly = hourly.max(by: { $0.usedPercent < $1.usedPercent }) {
+        if let maxHourly = selectRepresentativeBucket(from: hourly, now: now) {
             results.append(QuotaBucket(
                 id: "\(poolId)-5h",
                 label: "\(poolName) (5-Hour)",
@@ -506,7 +518,15 @@ public enum AntigravityUsageProvider {
                 resetTime: maxHourly.resetTime
             ))
         }
-        if let maxWeekly = weekly.max(by: { $0.usedPercent < $1.usedPercent }) {
+        if let maxDaily = selectRepresentativeBucket(from: daily, now: now) {
+            results.append(QuotaBucket(
+                id: "\(poolId)-daily",
+                label: "\(poolName) (Daily)",
+                usedPercent: maxDaily.usedPercent,
+                resetTime: maxDaily.resetTime
+            ))
+        }
+        if let maxWeekly = selectRepresentativeBucket(from: weekly, now: now) {
             results.append(QuotaBucket(
                 id: "\(poolId)-weekly",
                 label: "\(poolName) (Weekly)",
@@ -515,17 +535,10 @@ public enum AntigravityUsageProvider {
             ))
         }
         
-        if results.isEmpty, let maxUnknown = unknown.max(by: { $0.usedPercent < $1.usedPercent }) {
-            let label: String
-            if let reset = maxUnknown.resetTime {
-                let seconds = reset.timeIntervalSince(now)
-                label = seconds <= 24 * 3600 ? "\(poolName) (5-Hour)" : "\(poolName) (Weekly)"
-            } else {
-                label = poolName
-            }
+        if results.isEmpty, let maxUnknown = selectRepresentativeBucket(from: unknownNoDate, now: now) {
             results.append(QuotaBucket(
                 id: poolId,
-                label: label,
+                label: poolName,
                 usedPercent: maxUnknown.usedPercent,
                 resetTime: maxUnknown.resetTime
             ))
@@ -536,18 +549,21 @@ public enum AntigravityUsageProvider {
     
     private static func buildPoolGroup(
         geminiCandidates: [QuotaBucket],
-        claudeCandidates: [QuotaBucket]
+        claudeCandidates: [QuotaBucket],
+        now: Date = Date()
     ) -> [QuotaGroup]? {
         var poolBuckets: [QuotaBucket] = []
         poolBuckets.append(contentsOf: buildWindowedBuckets(
             poolName: "Gemini",
             poolId: "agy-gemini-pool",
-            candidates: geminiCandidates
+            candidates: geminiCandidates,
+            now: now
         ))
         poolBuckets.append(contentsOf: buildWindowedBuckets(
             poolName: "Claude",
             poolId: "agy-claude-pool",
-            candidates: claudeCandidates
+            candidates: claudeCandidates,
+            now: now
         ))
         
         guard !poolBuckets.isEmpty else { return nil }
@@ -656,15 +672,6 @@ public enum AntigravityUsageProvider {
         config.timeoutIntervalForRequest = 2.5
         config.timeoutIntervalForResource = 3.0
         return URLSession(configuration: config, delegate: LoopbackTrustDelegate(), delegateQueue: nil)
-    }
-    
-    private static func parseISO8601(_ str: String) -> Date? {
-        let f1 = ISO8601DateFormatter()
-        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f1.date(from: str) { return d }
-        let f2 = ISO8601DateFormatter()
-        f2.formatOptions = [.withInternetDateTime]
-        return f2.date(from: str)
     }
     
     private static func runProcess(_ executable: String, arguments: [String], timeout: TimeInterval) -> (status: Int32, stdout: String)? {

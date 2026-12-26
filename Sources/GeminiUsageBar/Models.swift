@@ -17,10 +17,11 @@ public struct QuotaBucket: Identifiable, Equatable {
     
     public func resetCountdownText(from now: Date = Date()) -> String? {
         guard let resetTime = resetTime else { return resetLabel }
-        let seconds = Int(resetTime.timeIntervalSince(now))
-        if seconds <= 0 {
+        let interval = resetTime.timeIntervalSince(now)
+        if interval <= 0 {
             return "Resets in 0m"
         }
+        let seconds = Int(interval)
         let days = seconds / 86400
         let hours = (seconds % 86400) / 3600
         let minutes = (seconds % 3600) / 60
